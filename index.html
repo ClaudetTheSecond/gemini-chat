@@ -634,34 +634,88 @@ function fallbackOrder() {
   return [chosen, ...others].slice(0, 4);
 }
 
-// Busy (503/500): wait and retry, then try another model. Limit (429): try another model at once.
-async function openStream(payload, signal, onNote) {
+// Time limits: a model that sends no text in 45 s counts as busy (try the next model).
+// Once text arrives, 60 s with nothing new means Google stopped sending.
+let FIRST_TEXT_MS = 45000, STALL_MS = 60000; // "let" so tests can shorten them
+class SlowModel extends Error {}
+const stopped = () => new DOMException("Stopped", "AbortError");
+
+// One request to one model. Returns {ok:true} or {status, msg} for an HTTP error.
+async function streamOnce(model, payload, userSignal, onLine) {
+  const ctrl = new AbortController();
+  let timedOut = false, gotText = false, timer;
+  const arm = (ms) => { clearTimeout(timer); timer = setTimeout(() => { timedOut = true; ctrl.abort(); }, ms); };
+  const userStop = () => ctrl.abort();
+  userSignal.addEventListener("abort", userStop, { once: true });
+  arm(FIRST_TEXT_MS);
+  try {
+    let r;
+    try {
+      r = await fetch(`${API}/models/${model}:streamGenerateContent?alt=sse`, {
+        method: "POST", signal: ctrl.signal,
+        headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
+        body: JSON.stringify(payload),
+      });
+    } catch {
+      if (userSignal.aborted) throw stopped();
+      if (timedOut) throw new SlowModel();
+      throw new Error("Could not reach Google. Check your internet connection.");
+    }
+    if (!r.ok) {
+      const j = await r.json().catch(() => ({}));
+      return { status: r.status, msg: j.error?.message || `Error ${r.status}` };
+    }
+    const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
+    ctrl.signal.addEventListener("abort", () => reader.cancel().catch(() => {}), { once: true });
+    let buf = "";
+    for (;;) {
+      const { value, done } = await reader.read().catch((e) => { if (ctrl.signal.aborted) return { done: true }; throw e; });
+      if (userSignal.aborted) throw stopped();
+      if (timedOut) {
+        if (!gotText) throw new SlowModel();
+        throw new Error("Google stopped sending the answer. Press Redo to try again.");
+      }
+      if (done) break;
+      buf += value;
+      const lines = buf.split("\n");
+      buf = lines.pop();
+      for (const line of lines) if (onLine(line)) gotText = true;
+      if (gotText) arm(STALL_MS);
+    }
+    onLine(buf.trim()); // last line can arrive without a newline
+    return { ok: true };
+  } finally {
+    clearTimeout(timer);
+    userSignal.removeEventListener("abort", userStop);
+  }
+}
+
+// Busy (503/500): wait and retry, then try another model.
+// Limit (429) or no answer in time: try another model at once.
+async function generate(payload, signal, onStart, onNote, onLine) {
   let lastMsg = "";
   for (const model of fallbackOrder()) {
     for (let attempt = 0; attempt < 2; attempt++) {
-      let r;
-      try {
-        r = await fetch(`${API}/models/${model}:streamGenerateContent?alt=sse`, {
-          method: "POST", signal,
-          headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
-          body: JSON.stringify(payload),
-        });
-      } catch (e) {
-        if (e.name === "AbortError") throw e;
-        throw new Error("Could not reach Google. Check your internet connection.");
+      onStart(model);
+      let res;
+      try { res = await streamOnce(model, payload, signal, onLine); }
+      catch (e) {
+        if (!(e instanceof SlowModel)) throw e;
+        lastMsg = `${modelLabel(model)} did not answer in time.`;
+        onNote(`${modelLabel(model)} is not answering. Trying another model…`);
+        break;
       }
-      if (r.ok) return { r, model };
-      const j = await r.json().catch(() => ({}));
-      lastMsg = j.error?.message || `Error ${r.status}`;
-      const overloaded = r.status === 503 || r.status === 500;
-      if (!overloaded && r.status !== 429) throw new Error(lastMsg);
+      if (res.ok) return;
+      lastMsg = res.msg;
+      const overloaded = res.status === 503 || res.status === 500;
+      if (!overloaded && res.status !== 429) throw new Error(lastMsg);
       if (overloaded && attempt === 0) { onNote(`${modelLabel(model)} is busy. Trying again…`); await sleep(2500, signal); continue; }
-      onNote(r.status === 429 ? `${modelLabel(model)} free limit reached. Trying another model…`
-                              : `${modelLabel(model)} is still busy. Trying another model…`);
+      onNote(res.status === 429 ? `${modelLabel(model)} free limit reached. Trying another model…`
+                                : `${modelLabel(model)} is still busy. Trying another model…`);
       break;
     }
   }
-  throw new Error("All models are busy or at their free limit. Wait a minute and try again.\n\n" + lastMsg);
+  throw new Error("No model answered. They are busy or at their free limit. Wait a minute and try again.\n\n" + lastMsg);
 }
 
 async function reply(c) {
@@ -689,43 +743,50 @@ async function reply(c) {
   const instructions = localStorage.getItem("instructions");
   if (instructions) payload.systemInstruction = { parts: [{ text: instructions }] };
 
+  // Until the first text arrives, show what is happening and how long it has taken.
+  const chosen = $("modelSelect").value;
+  let status = "Thinking…", started = Date.now();
+  const showStatus = () => {
+    if (answer.text) return;
+    body.innerHTML = md(`*${status} ${Math.round((Date.now() - started) / 1000)}s*`);
+  };
+  showStatus();
+  const ticker = setInterval(showStatus, 1000);
+
   const handle = (line) => {
-    if (!line.startsWith("data:")) return;
+    if (!line.startsWith("data:")) return false;
     const j = JSON.parse(line.slice(5));
     if (j.error) throw new Error(j.error.message);
     const cand = j.candidates?.[0];
-    answer.text += (cand?.content?.parts || []).filter((p) => !p.thought).map((p) => p.text || "").join("");
+    const add = (cand?.content?.parts || []).filter((p) => !p.thought).map((p) => p.text || "").join("");
+    answer.text += add;
     if (cand?.finishReason === "SAFETY") answer.text += "\n\n*(Answer stopped by Google's safety filter.)*";
     if (cand?.finishReason === "MAX_TOKENS") answer.text += "\n\n*(Answer cut off: it reached the length limit.)*";
+    if (!answer.text) return false;
     const box = $("messages");
     const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
     body.innerHTML = md(view(answer));
     if (nearBottom && el.isConnected) scrollDown();
+    return !!add;
   };
 
   try {
-    const { r, model } = await openStream(payload, controller.signal, (note) => { body.innerHTML = md(`*${note}*`); });
-    if (model !== $("modelSelect").value) answer.note = `${modelLabel($("modelSelect").value)} was busy, so ${modelLabel(model)} answered.`;
-    body.innerHTML = md(view(answer));
-    const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
-    const signal = controller.signal;
-    signal.addEventListener("abort", () => reader.cancel().catch(() => {}), { once: true });
-    let buf = "";
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (signal.aborted) throw new DOMException("Stopped", "AbortError");
-      if (done) break;
-      buf += value;
-      const lines = buf.split("\n");
-      buf = lines.pop();
-      lines.forEach(handle);
-    }
-    handle(buf.trim()); // last line can arrive without a newline
+    await generate(payload, controller.signal,
+      (model) => {
+        answer.text = ""; started = Date.now();
+        status = model === chosen ? "Thinking…" : `${modelLabel(model)} is thinking…`;
+        answer.note = model === chosen ? undefined : `${modelLabel(chosen)} was busy, so ${modelLabel(model)} answered.`;
+        showStatus();
+      },
+      (note) => { status = note; started = Date.now(); showStatus(); },
+      handle);
     if (!answer.text) answer.text = "*(No answer came back. Press Redo to try again.)*";
   } catch (err) {
     if (err.name === "AbortError" || controller?.signal.aborted) answer.text += (answer.text ? "\n\n" : "") + "*(Stopped.)*";
-    else { answer.error = true; answer.text = err.message || String(err); }
+    else if (answer.text) answer.text += `\n\n*(${err.message || err})*`; // keep the part that arrived
+    else { answer.error = true; answer.note = undefined; answer.text = err.message || String(err); }
   }
+  clearInterval(ticker);
   live = null; controller = null; busy = false;
   if (chats.includes(c)) {  // the chat can be deleted while the answer is written
     c.messages.push(answer);
