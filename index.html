@@ -424,6 +424,42 @@ $("composer").onsubmit = async (e) => {
 };
 
 // ---------- Gemini call (streaming) ----------
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const modelLabel = (id) => [...$("modelSelect").options].find((o) => o.value === id)?.text || id;
+
+// Order to try when a model is busy: chosen model, then Flash, then Flash-Lite, then the rest.
+function fallbackOrder() {
+  const chosen = $("modelSelect").value;
+  const rank = (id) => (/flash/i.test(id) && !/lite/i.test(id) ? 0 : /lite/i.test(id) ? 1 : 2) + (/preview|exp/i.test(id) ? 3 : 0);
+  const others = [...$("modelSelect").options].map((o) => o.value).filter((id) => id !== chosen)
+    .sort((a, b) => rank(a) - rank(b) || b.localeCompare(a, undefined, { numeric: true }));
+  return [chosen, ...others].slice(0, 4);
+}
+
+// Busy (503/500): wait and retry, then try another model. Limit (429): try another model at once.
+async function openStream(contents, onNote) {
+  let lastMsg = "";
+  for (const model of fallbackOrder()) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const r = await fetch(`${API}/models/${model}:streamGenerateContent?alt=sse`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
+        body: JSON.stringify({ contents }),
+      });
+      if (r.ok) return { r, model };
+      const j = await r.json().catch(() => ({}));
+      lastMsg = j.error?.message || `Error ${r.status}`;
+      const busy = r.status === 503 || r.status === 500;
+      if (!busy && r.status !== 429) throw new Error(lastMsg);
+      if (busy && attempt === 0) { onNote(`${modelLabel(model)} is busy. Trying again…`); await sleep(2500); continue; }
+      onNote(r.status === 429 ? `${modelLabel(model)} free limit reached. Trying another model…`
+                              : `${modelLabel(model)} is still busy. Trying another model…`);
+      break;
+    }
+  }
+  throw new Error("All models are busy or at their free limit. Wait a minute and try again.\n\n" + lastMsg);
+}
+
 async function reply(c) {
   busy = true; updateSend();
   const answer = { role: "model", text: "" };
@@ -441,18 +477,9 @@ async function reply(c) {
   }));
 
   try {
-    const model = $("modelSelect").value;
-    const r = await fetch(`${API}/models/${model}:streamGenerateContent?alt=sse`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
-      body: JSON.stringify({ contents }),
-    });
-    if (!r.ok) {
-      const j = await r.json().catch(() => ({}));
-      let msg = j.error?.message || `Error ${r.status}`;
-      if (r.status === 429) msg = "Free-tier limit reached. Wait a minute and try again, or pick another model.\n\n" + msg;
-      throw new Error(msg);
-    }
+    const { r, model } = await openStream(contents, (note) => { body.innerHTML = md(`*${note}*`); });
+    if (model !== $("modelSelect").value) answer.text = `*(${modelLabel($("modelSelect").value)} was busy, so ${modelLabel(model)} answered.)*\n\n`;
+    body.innerHTML = "";
     const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
     let buf = "";
     for (;;) {
